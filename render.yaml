@@ -1,0 +1,35 @@
+# Render reads this file and creates the website and its database, both on the free plan.
+databases:
+  - name: stock-and-assets-db
+    plan: free
+    region: frankfurt
+    ipAllowList: [] # Only the website can reach the database.
+
+services:
+  - type: web
+    name: stock-and-assets
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: stock-and-assets-db
+          property: connectionString
+      - key: BOT_API_KEY
+        generateValue: true # n8n needs this. Copy it from the Environment page.
+      - key: ADMIN_EMAIL
+        sync: false # Render asks you for these.
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Admin
+      - key: SAMPLE_DATA
+        value: "true"
