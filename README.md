@@ -189,7 +189,7 @@ To write as somebody else, change `phone` in all three tools to that employee's 
 4. In n8n import `n8n/2-whatsapp.json`. Set the app address in the three tools, and choose the Header Auth, OpenAI and Postgres credentials as in part 2. The phone number is already the real sender's, in the tools and in the memory.
 5. **WhatsApp Trigger**: create a credential with the App ID as Client ID and the App secret as Client Secret.
 6. **Send reply**: create a credential with the access token and the WhatsApp Business Account ID.
-7. In the website, open **Employees** and give each person their WhatsApp number. A number that is not listed is refused.
+7. In the website, open **Employee list**, open each person, choose **Edit employee**, and add their WhatsApp number. A number that is not listed is refused.
 8. Publish the workflow and send a message from a listed phone.
 9. When it works, add your company number under **WhatsApp > API setup** and set the Meta app to **Live**. The workflow answers from whichever number received the message.
 

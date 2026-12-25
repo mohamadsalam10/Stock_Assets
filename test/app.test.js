@@ -39,7 +39,12 @@ test("sign-in, permissions and forged requests", async () => {
   const s = await web("GET", "/state", null, dennis);
   assert.deepEqual([s.users.length, s.moves.length, s.custody.length, "phone" in s.emps[0]], [0, 0, 0, false]);
   assert.equal((await web("POST", "/setup/items", { name: "X" }, dennis)).status, 403);
-  assert.equal((await web("GET", "/movements", null, dennis)).status, 403);
+  await say("take", { item: "tape", quantity: 1, destination: "Secret job" });
+  await web("POST", "/requests", { type: "take", to: "My job", reason: "x", lines: [{ item: "tape", place: "wh84", qty: 1 }] }, dennis);
+  const own = (await web("GET", "/state", null, dennis)).moves; // Only his own.
+  assert.deepEqual(own.map((m) => [m.was, m.from, m.to, m.qty]), [["take", "WH84", "My job", 1]]);
+  await web("POST", `/requests/${own[0].req}/undo`, {}, dennis);
+  await say("undo");
   await web("DELETE", "/setup/users/" + u.id);
   assert.equal((await web("GET", "/state", null, dennis)).status, 401);
 });
@@ -123,4 +128,19 @@ test("setup rules", async () => {
   const shoes = (await web("GET", "/state")).items.find((i) => i.id === "shoes");
   assert.match((await web("PUT", "/setup/items/shoes", { ...shoes, sizeText: "41,42" })).error, /still in use/);
   assert.equal((await web("PUT", "/setup/items/shoes", { ...shoes, sizeText: "41,42,43,44,45" })).status, 200);
+});
+
+test("movements page shows every kind with from and to", async () => {
+  await web("POST", "/requests", { type: "add", to: "Box Co", lines: [{ item: "lbox", place: "wh84", qty: 7 }] });
+  await web("POST", "/requests", { type: "transfer", dest: "dip9", reason: "x", lines: [{ item: "shirt", size: "S", place: "wh90", qty: 1 }, { item: "lbox", place: "wh84", qty: 2 }] });
+  await web("POST", "/requests", { type: "give", emp: "e2", reason: "x", lines: [{ item: "shirt", size: "M", place: "wh90", qty: 1 }] });
+  await say("return", { item: "sim card", outcome: "lost" });
+  const find = async (path) => { const r = await fetch(base + "/api/movements" + path, { headers: { cookie } }); return (await r.json()).map((m) => [m.type, m.was, m.name, m.from, m.to]); };
+  const top = await find("");
+  assert.deepEqual(top.slice(0, 5), [["ret", "ret", "SIM card", "Movers crew member 1", "Lost"], ["give", "give", "T-shirt", "WH90", "Warehouse staff 4"],
+    ["transfer", "transfer", "T-shirt", "WH90", "DIP9"], ["transfer", "transfer", "Large box", "WH84", "DIP9"], ["add", "add", "Large box", "Box Co", "WH84"]]);
+  await say("undo");
+  assert.deepEqual((await find("?kind=ret"))[0], ["undo", "ret", "SIM card", "Lost", "Movers crew member 1"]);
+  assert.ok((await find("?kind=add")).every((m) => m[1] === "add"));
+  assert.equal((await find("?q=box co")).length, 1);
 });

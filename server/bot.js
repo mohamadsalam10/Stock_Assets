@@ -46,7 +46,7 @@ export function botRoutes(db, apiKey) {
     try {
       const phone = phoneDigits(req.body.phone);
       const { rows: [who] } = await db.query("SELECT * FROM employees WHERE phone=$1 AND active", [phone]);
-      if (!who) return res.json({ ok: false, known: false, message: `This number (+${phone}) is not registered in Stock and Assets. Ask the office to add it to your name on the Employees page.` });
+      if (!who) return res.json({ ok: false, known: false, message: `This number (+${phone}) is not registered in Stock and Assets. Ask the office to add it to your name on the Employee list page.` });
       res.json(await fn(who, req.body));
     } catch (e) {
       if (!(e instanceof Bad)) throw e;

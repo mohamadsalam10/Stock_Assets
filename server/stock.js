@@ -63,10 +63,10 @@ export async function record(q, input, actor) {
   const again = await alreadyDone(q, actor);
   if (again) return again;
   const { type } = input;
-  if (!["take", "transfer", "give", "add", "ret"].includes(type)) bad("Choose what kind of request this is.");
+  if (!["take", "transfer", "give", "add", "ret"].includes(type)) bad("Choose what kind of movement this is.");
   const r = { id: newId(), type, reason: clean(input.reason, 500), dest: null, emp: null, lines: [] };
   if (!Array.isArray(input.lines) || !input.lines.length) bad("Add at least one item.");
-  if (input.lines.length > 100) bad("One request can have up to 100 lines.");
+  if (input.lines.length > 100) bad("One movement can have up to 100 items.");
 
   if (type === "take") {
     const to = clean(input.to) || bad("Write where it is going.");
@@ -204,9 +204,9 @@ export async function undo(q, requestId, actor) {
   await lock(q);
   const again = await alreadyDone(q, actor);
   if (again) return again;
-  const old = (await one(q, "SELECT * FROM requests WHERE id=$1", [clean(requestId)])) || bad("This request was not found.");
-  if (old.type === "undo") bad("An undo cannot be undone. Make a new request instead.");
-  if (old.undone) bad("This request was already undone.");
+  const old = (await one(q, "SELECT * FROM requests WHERE id=$1", [clean(requestId)])) || bad("This movement was not found.");
+  if (old.type === "undo") bad("An undo cannot be undone. Record a new movement instead.");
+  if (old.undone) bad("This movement was already undone.");
   const r = { id: newId(), type: "undo", title: `Undo: ${old.title}`, reason: "", dest: old.dest_id, emp: old.employee_id, lines: old.lines };
   const before = await totals(q, r.lines);
   await saveRequest(q, r, actor);

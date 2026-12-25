@@ -3,7 +3,7 @@ import express from "express";
 import { fileURLToPath } from "node:url";
 import { MAIN, PERMS, newId } from "./db.js";
 import { startSession, endSession, currentUser, checkPassword, hashPassword, loginLimit } from "./auth.js";
-import { Bad, record, undo, lock } from "./stock.js";
+import { Bad, record, undo, lock, label } from "./stock.js";
 import { phoneDigits } from "./phone.js";
 import { botRoutes } from "./bot.js";
 
@@ -55,7 +55,7 @@ export function createApp(db, env = process.env) {
   const actor = (req) => ({ userId: req.user.id, name: req.user.name, source: "web" });
 
   app.get("/api/state", async (req, res) => res.json(await state(db, req.user)));
-  app.get("/api/movements", need("moves"), async (req, res) => res.json(await movements(db, text(req.query.q))));
+  app.get("/api/movements", need("moves", "request"), async (req, res) => res.json(await movements(db, req.user, text(req.query.q), text(req.query.kind))));
   app.post("/api/password", async (req, res) => {
     if (!(await checkPassword(String(req.body.old ?? ""), req.user.password))) bad("The current password is wrong.");
     await db.query("UPDATE users SET password=$2 WHERE id=$1", [req.user.id, await newPassword(req.body.password)]);
@@ -68,7 +68,7 @@ export function createApp(db, env = process.env) {
   // Stock
   app.post("/api/requests", need("request"), async (req, res) => {
     const b = req.body;
-    if (b.type === "ret") bad("Use the Return button on the Custody page.");
+    if (b.type === "ret") bad("Use the Return button on the employee profile.");
     res.json(await db.tx(async (q) => {
       let emp = b.emp;
       if (b.type === "give" && emp === "new") {
@@ -81,14 +81,14 @@ export function createApp(db, env = process.env) {
     }));
   });
   app.post("/api/returns", need("request"), async (req, res) => {
-    if (!req.user.perms.includes("custody")) bad("You need the Custody permission for this.");
+    if (!req.user.perms.includes("custody")) bad("You need the Employee list permission for this.");
     const { cust, qty, place, cond, out } = req.body;
     res.json(await db.tx((q) => record(q, { type: "ret", out, lines: [{ cust, qty, place, cond }] }, actor(req))));
   });
   app.post("/api/requests/:id/undo", need("request"), async (req, res) => {
     res.json(await db.tx(async (q) => {
       const { rows: [r] } = await q.query("SELECT by_user FROM requests WHERE id=$1", [req.params.id]);
-      if (r && r.by_user !== req.user.id && !req.user.perms.includes("moves")) bad("You can undo only your own requests.");
+      if (r && r.by_user !== req.user.id && !req.user.perms.includes("moves")) bad("You can undo only your own movements.");
       return undo(q, req.params.id, actor(req));
     }));
   });
@@ -243,27 +243,38 @@ async function freeEmployeeName(q, name, id = "") {
   if (rows.length) bad(`${name} already exists.`);
 }
 
-async function movements(db, search) {
-  const { rows } = await db.query(`SELECT m.id, m.at, i.name AS item, m.size, m.sn, w.name AS place, m.change, m.what, m.by_name AS by, m.source
-    FROM movements m JOIN items i ON i.id=m.item_id LEFT JOIN warehouses w ON w.id=m.warehouse_id
-    WHERE $1='' OR strpos(lower(i.name||' '||m.size||' '||m.sn||' '||m.what||' '||m.by_name||' '||coalesce(w.name,'')), lower($1)) > 0
-    ORDER BY m.id DESC LIMIT 300`, [search]);
-  return rows;
+// One row for each item that was added, removed, moved, given or returned, with where it came from and went to.
+// People without the "See all movements" permission get only their own.
+const KINDS = { add: "Add stock", take: "Take out: ", transfer: "Transfer to ", give: "Give to ", ret: "Return from " };
+async function movements(db, user, search = "", kind = "") {
+  const { rows } = await db.query(`SELECT r.id AS req, r.type, r.title, r.reason, r.undone, r.at, r.source, r.by_name AS by, r.by_user=$1 AS mine, r.lines AS all_lines,
+      l.line, w.name AS place, d.name AS dest, e.name AS emp
+    FROM requests r CROSS JOIN LATERAL jsonb_array_elements(r.lines) WITH ORDINALITY AS l(line, n)
+    LEFT JOIN warehouses w ON w.id = l.line->>'place' LEFT JOIN warehouses d ON d.id = r.dest_id LEFT JOIN employees e ON e.id = r.employee_id
+    WHERE ($2 OR r.by_user=$1) AND ($3='' OR r.type=$3 OR (r.type='undo' AND strpos(r.title, 'Undo: ' || $4) = 1))
+      AND ($5='' OR strpos(lower(concat_ws(' ', l.line->>'name', l.line->>'size', l.line->>'sn', l.line->>'sns', r.title, r.reason, r.by_name, w.name, d.name, e.name)), lower($5)) > 0)
+    ORDER BY r.seq DESC, l.n LIMIT 300`, [user.id, user.perms.includes("moves"), KINDS[kind] ? kind : "", KINDS[kind] || "", search]);
+  return rows.map(({ all_lines, line: l, place, dest, emp, title, ...m }) => {
+    const first = title.replace(/^Undo: /, ""), was = Object.keys(KINDS).find((k) => first.startsWith(KINDS[k])), rest = first.slice(KINDS[was].length);
+    const lost = rest.endsWith(": lost") ? "Lost" : "Damaged";
+    let [from, to] = { add: [rest.replace(/^ from /, "") || "New stock", place], take: [place, rest], transfer: [place, dest], give: [place, emp], ret: [emp, place || lost] }[was];
+    if (m.type === "undo") [from, to] = [to, from];
+    return { ...m, was, title, from, to, name: l.name, size: l.size, sn: l.sn, sns: l.sns, qty: l.qty, lines: all_lines.map((x) => `${x.qty} × ${label(x)}`).join(", ") };
+  });
 }
 
 // Everything this user is allowed to see, in one answer.
 async function state(db, u) {
   const can = (p) => u.perms.includes(p), all = async (sql, p) => (await db.query(sql, p)).rows;
-  const s = { main: MAIN, me: { id: u.id, name: u.name, email: u.email, p: u.perms }, locs: [], items: [], qty: {}, pieces: [], emps: [], custody: [], reqs: [], moves: [], bell: [], unseen: 0, users: [] };
+  const s = { main: MAIN, me: { id: u.id, name: u.name, email: u.email, p: u.perms }, locs: [], items: [], qty: {}, pieces: [], emps: [], custody: [], moves: [], bell: [], unseen: 0, users: [] };
   if (!u.perms.length) return s;
   s.locs = await all("SELECT id,name,branch FROM warehouses ORDER BY pos");
   s.items = await all(`SELECT id,name,type,unit,min,serial,sizes,kit,active,${USED} AS used FROM items i ORDER BY pos`);
   for (const r of await all("SELECT * FROM stock WHERE qty>0")) s.qty[`${r.item_id}|${r.size}|${r.warehouse_id}`] = r.qty;
   s.pieces = await all("SELECT item_id AS item, sn, warehouse_id AS place, cond FROM pieces ORDER BY sn");
   s.emps = await all(`SELECT id,name,active${can("setup") ? ",phone" : ""} FROM employees ORDER BY pos`);
-  if (can("custody") || can("stock")) s.custody = await all("SELECT id, employee_id AS emp, item_id AS item, size, sn, qty, cond, since FROM custody ORDER BY since, id");
-  if (can("request")) s.reqs = await all(`SELECT id,type,title,reason,lines,by_name AS by,by_user=$1 AS mine,source,undone,at FROM requests WHERE $2 OR by_user=$1 ORDER BY seq DESC LIMIT 100`, [u.id, can("moves")]);
-  if (can("moves")) s.moves = await movements(db, "");
+  if (can("custody") || can("stock") || can("setup")) s.custody = await all("SELECT id, employee_id AS emp, item_id AS item, size, sn, qty, cond, since FROM custody ORDER BY since, id");
+  if (can("moves") || can("request")) s.moves = await movements(db, u);
   if (can("stock")) {
     s.bell = await all("SELECT text AS t, at, at > $1 AS unseen FROM alerts ORDER BY id DESC LIMIT 30", [u.bell_seen]);
     s.unseen = s.bell.filter((b) => b.unseen).length;
