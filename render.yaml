@@ -3,7 +3,12 @@ databases:
   - name: stock-and-assets-db
     plan: free
     region: frankfurt
-    ipAllowList: [] # Only the website can reach the database.
+    # n8n keeps its chat memory in this database, so it must be reachable from outside.
+    # It still needs the password. If n8n has a fixed address, put it here instead, for example 1.2.3.4/32.
+    # To block all outside access again, use: ipAllowList: []
+    ipAllowList:
+      - source: 0.0.0.0/0
+        description: n8n chat memory
 
 services:
   - type: web
