@@ -55,7 +55,7 @@ test("WhatsApp: take, ask when unclear, and count a repeated message once", asyn
   assert.match((await say("take", { item: "box", quantity: 1, destination: "JLT" })).message, /Medium box; Large box/);
   assert.match((await say("take", { item: "medium box", quantity: 1 })).message, /Where is/);
   assert.match((await say("take", { item: "medium box", quantity: 0, destination: "JLT" })).message, /How many/);
-  assert.match((await say("take", { item: "tablet", quantity: 1, destination: "JLT" })).message, /asset/);
+  assert.match((await say("take", { item: "tablet", quantity: 1, destination: "JLT" })).message, /not used up/);
   const start = await qty("mbox||wh84"), msg = { item: "medium boxes", quantity: 5, destination: "JLT move", message_id: "m1" };
   assert.equal((await say("take", msg)).ok, true);
   assert.match((await say("take", msg)).message, /^Already recorded/);
@@ -143,4 +143,59 @@ test("movements page shows every kind with from and to", async () => {
   assert.deepEqual((await find("?kind=ret"))[0], ["undo", "ret", "SIM card", "Lost", "Movers crew member 1"]);
   assert.ok((await find("?kind=add")).every((m) => m[1] === "add"));
   assert.equal((await find("?q=box co")).length, 1);
+});
+
+test("equipment stays per warehouse and is never used up", async () => {
+  assert.match((await say("take", { item: "trolley", quantity: 1, destination: "JLT" })).message, /not used up/);
+  assert.equal((await say("transfer", { item: "trolley", quantity: 2, from_warehouse: "WH84", to_warehouse: "G11" })).ok, true);
+  assert.deepEqual([await qty("trolley||wh84"), await qty("trolley||g11")], [6, 5]);
+  assert.equal((await say("give", { item: "trolley", quantity: 1, from_warehouse: "WH84", destination: "JLT move" })).ok, true);
+  assert.equal((await say("return", { item: "trolley", quantity: 1, to_warehouse: "WH84" })).ok, true);
+  assert.match((await say("write_off", { item: "pallet jack", quantity: 1, from_warehouse: "WH84" })).message, /What happened/);
+  assert.equal((await say("write_off", { item: "pallet jack", quantity: 1, from_warehouse: "WH84", outcome: "broken" })).ok, true);
+  assert.equal(await qty("jack||wh84"), 1);
+  await say("undo");
+  assert.equal(await qty("jack||wh84"), 2);
+});
+
+test("vehicle keys: hand over, spare at a warehouse, lost, undo", async () => {
+  const where = async (id) => { const k = (await web("GET", "/state")).keys.find((x) => x.id === id); return k.emp || k.place || (k.lost ? "lost" : ""); };
+  assert.match((await say("key", { item: "truck 1" })).message, /Who has the key/);
+  assert.match((await say("key", { item: "truck 1", employee: "me" })).message, /already recorded/);
+  assert.match((await say("key", { item: "truck 1", employee: "warehouse staff 4", message_id: "k1" })).message, /main key to Warehouse staff 4. Before: Movers crew member 1/);
+  assert.match((await say("key", { item: "truck 1", employee: "warehouse staff 4", message_id: "k1" })).message, /^Already recorded/);
+  assert.equal(await where("v1m"), "e2");
+  await say("undo");
+  assert.equal(await where("v1m"), "e1");
+  await say("key", { item: "van", key: "spare", employee: "me" });
+  assert.equal(await where("v2s"), "e1");
+  await say("key", { item: "van 1", to_warehouse: "WH90" }); // The one the sender has.
+  assert.equal(await where("v2s"), "wh90");
+  await say("key", { item: "van 1", key: "spare", outcome: "lost" });
+  assert.equal(await where("v2s"), "lost");
+  assert.equal((await bot("/lookup", { what: "vehicles", search: "van" })).results[1].where, "lost");
+  assert.equal((await web("POST", "/setup/vehicles", { name: "Van 1" })).status, 400);
+  const id = (await web("POST", "/setup/vehicles", { name: "Van 2", plate: "X", spares: 2 })).id;
+  assert.deepEqual((await web("GET", "/state")).keys.filter((k) => k.vehicle === id).map((k) => k.label), ["Main key", "Spare key", "Spare key 2"]);
+  assert.equal((await web("PUT", "/setup/vehicles/" + id, { name: "Van 2", plate: "X", spares: 0 })).status, 200);
+});
+
+test("accommodation: one home each, full, move out, undo", async () => {
+  const home = async (e) => (await web("GET", "/state")).stays.find((s) => s.emp === e)?.home;
+  assert.match((await say("move_in", { item: "dip" })).message, /to DIP accommodation/);
+  assert.equal(await home("e1"), "h2");
+  await say("undo");
+  assert.equal(await home("e1"), "h1");
+  const id = (await web("POST", "/setup/homes", { name: "Villa 9", beds: "1" })).id;
+  assert.equal((await web("POST", "/stays", { emp: "e3", home: id })).status, 200);
+  assert.match((await say("move_in", { item: "villa 9" })).message, /full: 1 of 1/);
+  assert.match((await web("DELETE", "/setup/homes/" + id)).error, /still live/);
+  assert.match((await web("DELETE", "/setup/employees/e3")).error, /accommodation/);
+  assert.deepEqual((await bot("/lookup", { what: "accommodation", search: "villa" })).results[0].people, ["New employee"]);
+  assert.equal((await say("move_out", { employee: "new employee" })).ok, true);
+  assert.equal(await home("e3"), undefined);
+  const me = (await bot("/lookup", { what: "custody", search: "me" })).results.map((x) => x.what);
+  assert.ok(me.includes("vehicle key") && me.includes("accommodation"));
+  const r = await fetch(base + "/api/movements?kind=stay", { headers: { cookie } });
+  assert.deepEqual((await r.json()).slice(0, 2).map((m) => [m.name, m.from, m.to]), [["New employee", "Villa 9", "Moved out"], ["New employee", "No accommodation", "Villa 9"]]);
 });

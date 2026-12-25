@@ -1,14 +1,16 @@
 // All stock rules live here. The website and WhatsApp both go through record().
 import { MAIN, newId } from "./db.js";
+import { putBack } from "./team.js";
 
 export class Bad extends Error {} // A problem to show to the person, in plain words.
 const bad = (text) => { throw new Bad(text); };
 export const CONDS = ["New", "Used, good", "Has a problem"];
+export const OFF = ["Broken", "Lost", "Sold"];
 const clean = (v, max = 200) => String(v ?? "").trim().slice(0, max);
 export const label = (l) => `${l.name}${l.size ? `, size ${l.size}` : ""}${l.sn ? ` (${l.sn})` : l.sns?.length ? ` (${l.sns.join(", ")})` : ""}`;
 
 export const lock = (q) => q.query("SELECT pg_advisory_xact_lock(7002)"); // One stock change at a time.
-const one = async (q, sql, params) => (await q.query(sql, params)).rows[0];
+export const one = async (q, sql, params) => (await q.query(sql, params)).rows[0];
 
 async function getItem(q, id) {
   return (await one(q, "SELECT * FROM items WHERE id=$1", [clean(id)])) || bad("Select an item.");
@@ -54,7 +56,7 @@ function whole(v, name) {
 
 /**
  * Record one request and update stock straight away.
- * input: { type: take|transfer|give|add|ret, to, dest, emp, reason, out, lines: [...] }
+ * input: { type: take|off|transfer|give|add|ret, to, dest, emp, reason, out, lines: [...] }
  * actor: { userId?, employeeId?, name, source: "web"|"whatsapp", key?, messageId? }
  * key makes a repeated call count once; messageId groups the changes from one WhatsApp message.
  */
@@ -63,7 +65,7 @@ export async function record(q, input, actor) {
   const again = await alreadyDone(q, actor);
   if (again) return again;
   const { type } = input;
-  if (!["take", "transfer", "give", "add", "ret"].includes(type)) bad("Choose what kind of movement this is.");
+  if (!["take", "off", "transfer", "give", "add", "ret"].includes(type)) bad("Choose what kind of movement this is.");
   const r = { id: newId(), type, reason: clean(input.reason, 500), dest: null, emp: null, lines: [] };
   if (!Array.isArray(input.lines) || !input.lines.length) bad("Add at least one item.");
   if (input.lines.length > 100) bad("One movement can have up to 100 items.");
@@ -71,6 +73,8 @@ export async function record(q, input, actor) {
   if (type === "take") {
     const to = clean(input.to) || bad("Write where it is going.");
     r.title = `Take out: ${to}`;
+  } else if (type === "off") {
+    r.title = `Written off: ${OFF.find((x) => x === input.out) || bad("Select what happened: broken, lost or sold.")}`;
   } else if (type === "transfer") {
     const dest = await getPlace(q, input.dest, "Select where to send it.");
     r.dest = dest.id; r.destMain = dest.branch === MAIN; r.title = `Transfer to ${dest.name}`;
@@ -107,8 +111,8 @@ export async function record(q, input, actor) {
     }
     const i = await getItem(q, raw.item);
     if (!i.active) bad(`${i.name} is not in use any more.`);
-    if (type === "take" && i.type === "asset") bad(`${i.name} is an asset, so record who keeps it (give to employee) or which warehouse it goes to (transfer).`);
-    if (type === "give" && i.type !== "asset") bad(`${i.name} is a consumable, so use Take out.`);
+    if (type === "take" && i.type !== "consumable") bad(`${i.name} is not used up, so record who has it (give to employee) or which warehouse it goes to (transfer).`);
+    if (type === "give" && i.type === "consumable") bad(`${i.name} is a consumable, so use Take out.`);
     const l = { item: i.id, name: i.name, serial: i.serial, size: clean(raw.size), sn: "", cond: CONDS.includes(raw.cond) ? raw.cond : "New" };
     if (i.sizes.length ? !i.sizes.includes(l.size) : l.size) bad(i.sizes.length ? `Select a size for ${i.name}: ${i.sizes.join(", ")}.` : `${i.name} has no sizes.`);
     if (i.serial && type !== "add") {
@@ -131,7 +135,7 @@ export async function record(q, input, actor) {
     if (type === "transfer") {
       if (l.place === r.dest) bad(`${i.name} is already in ${r.title.replace("Transfer to ", "")}.`);
       // As in the prototype: consumables sent to another branch count as used there.
-      l.arrives = i.type === "asset" || r.destMain;
+      l.arrives = i.type !== "consumable" || r.destMain;
     }
     r.lines.push(l);
   }
@@ -139,7 +143,7 @@ export async function record(q, input, actor) {
   const before = await totals(q, r.lines);
   await saveRequest(q, r, actor);
   for (const l of r.lines) {
-    if (["take", "transfer", "give"].includes(type)) {
+    if (["take", "off", "transfer", "give"].includes(type)) {
       if (l.serial) {
         if (type === "transfer") await q.query("UPDATE pieces SET warehouse_id=$2 WHERE sn=$1", [l.sn, r.dest]);
         else await q.query("DELETE FROM pieces WHERE sn=$1", [l.sn]);
@@ -169,12 +173,12 @@ export async function record(q, input, actor) {
   return { id: r.id, title: r.title, lines: r.lines, alerts: await lowAlerts(q, before) };
 }
 
-async function alreadyDone(q, actor) {
+export async function alreadyDone(q, actor) {
   if (!actor.key) return null;
   const r = await one(q, "SELECT * FROM requests WHERE message_key=$1", [actor.key]);
   return r ? { id: r.id, title: r.title, lines: r.lines, alerts: [], duplicate: true } : null;
 }
-const saveRequest = (q, r, a) =>
+export const saveRequest = (q, r, a) =>
   q.query(`INSERT INTO requests (id,type,title,reason,dest_id,employee_id,lines,source,by_user,by_employee,by_name,message_key,message_id)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
   [r.id, r.type, r.title, r.reason, r.dest, r.emp, JSON.stringify(r.lines), a.source, a.userId || null, a.employeeId || null, a.name, a.key || null, a.messageId || null]);
@@ -208,6 +212,12 @@ export async function undo(q, requestId, actor) {
   if (old.type === "undo") bad("An undo cannot be undone. Record a new movement instead.");
   if (old.undone) bad("This movement was already undone.");
   const r = { id: newId(), type: "undo", title: `Undo: ${old.title}`, reason: "", dest: old.dest_id, emp: old.employee_id, lines: old.lines };
+  if (old.type === "key" || old.type === "stay") {
+    await saveRequest(q, r, actor);
+    await q.query("UPDATE requests SET undone=true WHERE id=$1", [old.id]);
+    for (const l of r.lines) await putBack(q, old.type, l);
+    return { id: r.id, title: r.title, lines: r.lines, alerts: [] };
+  }
   const before = await totals(q, r.lines);
   await saveRequest(q, r, actor);
   await q.query("UPDATE requests SET undone=true WHERE id=$1", [old.id]);

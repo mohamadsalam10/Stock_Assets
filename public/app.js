@@ -2,13 +2,14 @@
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-const PERMS = [["stock", "See stock"], ["request", "Record movements"], ["custody", "Employee list"], ["moves", "See all movements"], ["setup", "Setup"]];
+const PERMS = [["stock", "See stock"], ["request", "Record movements"], ["custody", "Employees, vehicles, accommodation"], ["moves", "See all movements"], ["setup", "Setup"]];
 const TYPES = {
-  take: ["Take out", "Use items from the store"], transfer: ["Transfer", "Send items to another branch"],
-  give: ["Give to employee", "Items an employee keeps"], add: ["Add stock", "New items that arrived"],
+  add: ["Add stock", "New items that arrived"], take: ["Take out", "Consumables that get used up"], transfer: ["Move", "To another warehouse"],
+  give: ["Give to employee", "They have it until they return it"], off: ["Broken, lost or sold", "Remove it from stock for good"],
 };
+const TYPE = { consumable: ["Consumable", "It gets used up, for example boxes, tape, markers or cleaning materials."], equipment: ["Equipment", "It stays in a warehouse and is used again and again, for example trolleys, pallet jacks, scaffolding or lights."], asset: ["Staff item", "It is kept in stock and given to employees, for example uniforms, shoes or tablets."] };
 const CONDS = ["New", "Used, good", "Has a problem"];
-const PAGES = [["stock", "Stock"], ["moves", "Stock movements"], ["employees", "Employee list"],
+const PAGES = [["stock", "Stock"], ["vehicles", "Vehicles"], ["homes", "Accommodation"], ["employees", "Employee list"], ["moves", "Movements"],
   ["locations", "Locations", "Setup"], ["items", "Items", "Setup"], ["users", "Users and permissions", "Setup"]];
 
 let db = null, lastState = "", offline = false, busy = false;
@@ -33,7 +34,7 @@ async function load() {
   if (raw === lastState) return false;
   lastState = raw;
   db = data;
-  for (const x of [...db.custody, ...db.moves, ...db.bell]) x.at = new Date(x.at ?? x.since);
+  for (const x of [...db.custody, ...db.keys, ...db.stays, ...db.moves, ...db.bell]) x.at = new Date(x.at ?? x.since);
   return true;
 }
 async function searchMoves() {
@@ -46,7 +47,7 @@ async function searchMoves() {
 /* ---------- Reading the data ---------- */
 const by = (t, id) => db[t].find((x) => x.id === id), nm = (t, id) => by(t, id)?.name ?? "";
 const can = (p) => db.me.p.includes(p);
-const canSee = (p) => (p === "moves" ? can("moves") || can("request") : p === "employees" ? can("custody") || can("setup") : ["locations", "items", "users"].includes(p) ? can("setup") : can(p));
+const canSee = (p) => (p === "moves" ? can("moves") || can("request") : ["employees", "vehicles", "homes"].includes(p) ? can("custody") || can("setup") : ["locations", "items", "users"].includes(p) ? can("setup") : can(p));
 const locOf = (p) => by("locs", p), pn = (p) => nm("locs", p), isMain = (p) => locOf(p)?.branch === db.main, allP = () => db.locs.map((l) => l.id);
 const have = (i, size, p) => by("items", i)?.serial
   ? db.pieces.filter((x) => x.item === i && x.place === p).length
@@ -55,6 +56,8 @@ const sum = (list, f) => list.reduce((a, x) => a + f(x), 0);
 const inMain = (i) => sum(allP().filter(isMain), (p) => have(i, null, p)), inBr = (i) => sum(allP().filter((p) => !isMain(p)), (p) => have(i, null, p));
 const held = (i) => sum(db.custody.filter((c) => c.item === i), (c) => c.qty);
 const isLow = (i) => i.active && i.min !== null && inMain(i.id) <= i.min;
+const keyAt = (k) => (k.emp ? nm("emps", k.emp) : k.place ? pn(k.place) : k.lost ? "Lost" : "Not recorded");
+const homeOf = (e) => db.stays.find((s) => s.emp === e);
 const free = (i) => db.pieces.filter((p) => p.item === i), staff = () => db.emps.filter((e) => e.active);
 const day = (d) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const when = (d) => {
@@ -81,18 +84,18 @@ const save = (t) => `<div class="bar">${btn(S.form.id ? "Save changes" : t, "sav
 const via = (x) => (x.source === "whatsapp" ? " " + bdg("WhatsApp", "g") : "");
 
 /* ---------- Pages ---------- */
-const KIND = { add: ["Added", "g"], take: ["Removed", "d"], transfer: ["Moved", "b"], give: ["Given", "o"], ret: ["Returned", "g"] };
+const KIND = { add: ["Added", "g"], take: ["Removed", "d"], transfer: ["Moved", "b"], give: ["Given", "o"], ret: ["Returned", "g"], off: ["Written off", "d"], key: ["Key", "b"], stay: ["Accommodation", "b"] };
 const V = {
   stock() {
-    const q = S.q.toLowerCase(), rows = db.items.filter((i) => (i.active || inMain(i.id)) && (!S.kind || (S.kind === "low" ? isLow(i) : i.type === S.kind)) && i.name.toLowerCase().includes(q));
-    return head("Stock", `Everything in the main store in ${db.main}, and where to find it.`, can("request") ? btn("New movement", "newreq", "", "") : "") +
-      `<div class="bar">${seg("kind", [["", "All"], ["asset", "Assets"], ["consumable", "Consumables"], ["low", `Low stock (${db.items.filter(isLow).length})`]], S.kind)}${search("Search an item")}</div>` +
-      table(["Item", "Where", "#In stock", "#Minimum", "Status", ""], rows.map((i) => {
-        const ps = allP().filter((p) => isMain(p) && have(i.id, null, p)), o = S.det === i.id, more = i.type === "asset" || inBr(i.id) > 0;
-        return `<tr><td><b>${esc(i.name)}</b><br><span class="mut sm">${i.type === "asset" ? "Asset" : "Consumable"}</span></td>
+    const q = S.q.toLowerCase(), rows = db.items.filter((i) => (i.active || inMain(i.id) + inBr(i.id)) && (!S.kind || (S.kind === "low" ? isLow(i) : i.type === S.kind)) && i.name.toLowerCase().includes(q));
+    return head("Stock", "Everything we have in the warehouses, and where to find it.", can("request") ? btn("New movement", "newreq", "", "") : "") +
+      `<div class="bar">${seg("kind", [["", "All"], ["consumable", "Consumables"], ["equipment", "Equipment"], ["asset", "Staff items"], ["low", `Low stock (${db.items.filter(isLow).length})`]], S.kind)}${search("Search an item")}</div>` +
+      table(["Item", "Where", "#In stock", `#Minimum in ${esc(db.main)}`, "Status", ""], rows.map((i) => {
+        const ps = allP().filter((p) => have(i.id, null, p)), o = S.det === i.id, more = i.type !== "consumable";
+        return `<tr><td><b>${esc(i.name)}</b><br><span class="mut sm">${TYPE[i.type][0]}</span></td>
           <td><div class="places">${ps.map((p) => `<span>${esc(pn(p))}${ps.length > 1 ? `: <b>${have(i.id, null, p)}</b>` : ""}</span>`).join("") || '<span class="mut">None</span>'}</div></td>
-          <td class="n"><b>${inMain(i.id)}</b> ${esc(i.unit)}</td><td class="n mut">${i.min === null ? "Not set" : i.min}</td>
-          <td>${isLow(i) ? bdg("Low stock", "o") : bdg("OK", "g")}</td><td><div class="acts">${more ? btn(o ? "Hide" : "Details", "det", i.id) : ""}</div></td></tr>
+          <td class="n"><b>${inMain(i.id) + inBr(i.id)}</b> ${esc(i.unit)}</td><td class="n mut">${i.min === null ? "Not set" : i.min}</td>
+          <td>${isLow(i) ? bdg("Low stock", "o") : i.min === null ? "" : bdg("OK", "g")}</td><td><div class="acts">${more ? btn(o ? "Hide" : "Details", "det", i.id) : ""}</div></td></tr>
           ${o ? `<tr><td colspan="6">${detail(i)}</td></tr>` : ""}`;
       }), db.items.length ? "No items match." : "No items yet. Add them under Setup, Items.");
   },
@@ -100,24 +103,45 @@ const V = {
     const e = S.emp && staff().find((x) => x.id === S.emp);
     if (e) return profile(e);
     const q = S.q.trim().toLowerCase(), f = S.form, setup = can("setup"), has = (x) => db.custody.filter((c) => c.emp === x.id);
+    const keysOf = (x) => db.keys.filter((k) => k.emp === x.id).map((k) => nm("vehicles", k.vehicle) + (k.label === "Main key" ? "" : ` (${k.label.toLowerCase()})`)), home = (x) => nm("homes", homeOf(x.id)?.home), none = '<span class="mut">None</span>';
     const digits = q.replace(/\D/g, "").replace(/^0+/, "");
-    const rows = staff().filter((x) => (x.name + " " + has(x).map((c) => c.sn + " " + nm("items", c.item)).join(" ")).toLowerCase().includes(q) || (digits.length > 2 && (x.phone || "").includes(digits)));
-    return head("Employee list", "Open an employee to see the company assets they have.", setup && !f ? btn("Add employee", "form", "employees|", "") : "") + (f ? employeeForm(f) : "") +
-      `<div class="bar">${search("Search a name, asset or serial number")}</div>` +
-      table(["Employee", ...(setup ? ["WhatsApp number"] : []), "#Company assets", ""], rows.map((x) => `<tr class="link" data-act="emp" data-arg="${x.id}"><td><button type="button" class="name" data-act="emp" data-arg="${x.id}">${esc(x.name)}</button></td>
-        ${setup ? `<td>${x.phone ? "+" + esc(x.phone) : '<span class="mut">No number, cannot use WhatsApp</span>'}</td>` : ""}<td class="n">${sum(has(x), (c) => c.qty) || '<span class="mut">None</span>'}</td><td class="n mut" aria-hidden="true">›</td></tr>`), S.q ? "Nobody matches." : "No employees yet.") +
+    const rows = staff().filter((x) => (x.name + " " + [...has(x).map((c) => c.sn + " " + nm("items", c.item)), ...keysOf(x), home(x)].join(" ")).toLowerCase().includes(q) || (digits.length > 2 && (x.phone || "").includes(digits)));
+    return head("Employee list", "Open an employee to see everything they have from the company.", setup && !f ? btn("Add employee", "form", "employees|", "") : "") + (f ? employeeForm(f) : "") +
+      `<div class="bar">${search("Search name, item, vehicle or home")}</div>` +
+      table(["Employee", ...(setup ? ["WhatsApp number"] : []), "#Items", "Vehicle keys", "Accommodation", ""], rows.map((x) => `<tr class="link" data-act="emp" data-arg="${x.id}"><td><button type="button" class="name" data-act="emp" data-arg="${x.id}">${esc(x.name)}</button></td>
+        ${setup ? `<td>${x.phone ? "+" + esc(x.phone) : '<span class="mut">No number, cannot use WhatsApp</span>'}</td>` : ""}<td class="n">${sum(has(x), (c) => c.qty) || none}</td><td>${esc(keysOf(x).join(", ")) || none}</td><td>${esc(home(x)) || none}</td><td class="n mut" aria-hidden="true">›</td></tr>`), S.q ? "Nobody matches." : "No employees yet.") +
       (setup ? `<p class="mut">An employee with a number can record any stock change by WhatsApp, with no approval. A number that is not in this list is refused.</p>` : "");
   },
   moves() {
     const rows = S.moves || db.moves, shown = new Set(), filtered = S.q || S.kind;
-    return head("Stock movements", can("moves") ? "Everything added, removed, moved, or given to an employee, newest first." : "Everything you added, removed, moved, or gave to an employee, newest first.", can("request") && !S.d ? btn("New movement", "newreq", "", "") : "") + (S.d ? form() : "") +
-      `<div class="bar">${seg("kind", [["", "All"], ["add", "Added"], ["take", "Removed"], ["transfer", "Moved"], ["give", "Given"], ["ret", "Returned"]], S.kind)}${search("Search item, person or place")}</div>` +
-      table(["When", "Type", "Item", "#Quantity", "From", "To", "Reason", "By", ""], rows.map((m) => {
+    return head("Movements", can("moves") ? "Everything added, removed, moved, given or returned, plus vehicle keys and accommodation. Newest first." : "Everything you added, removed, moved, or gave to an employee, newest first.", can("request") && !S.d ? btn("New movement", "newreq", "", "") : "") + (S.d ? form() : "") +
+      `<div class="bar">${seg("kind", [["", "All"], ["add", "Added"], ["take", "Removed"], ["transfer", "Moved"], ["give", "Given"], ["ret", "Returned"], ["key", "Keys"], ["stay", "Accommodation"]], S.kind)}${search("Search item, person or place")}</div>` +
+      `<div class="tight">${table(["When", "Type", "Item", "#Quantity", "From", "To", "Reason", "By", ""], rows.map((m) => {
         const first = !shown.has(m.req), undo = first && m.type !== "undo" && !m.undone && can("request") && (m.mine || can("moves"));
         shown.add(m.req);
-        return `<tr class="${m.undone ? "undone" : ""}"><td class="when">${when(m.at)}</td><td>${m.type === "undo" ? bdg("Undo") : bdg(...KIND[m.was])}${m.undone ? `<br><span class="mut sm">Undone</span>` : ""}</td><td><b>${esc(itemText(m))}</b></td><td class="n"><b>${m.qty}</b></td>
+        return `<tr class="${m.undone ? "undone" : ""}"><td class="when">${when(m.at)}</td><td>${m.type === "undo" ? bdg("Undo") : bdg(...KIND[m.was])}${m.undone ? `<br><span class="mut sm">Undone</span>` : ""}</td><td><b>${esc(itemText(m))}</b></td><td class="n">${["key", "stay"].includes(m.was) ? "" : `<b>${m.qty}</b>`}</td>
           <td>${esc(m.from)}</td><td>${esc(m.to)}</td><td>${esc(m.reason) || '<span class="mut">–</span>'}</td><td>${esc(m.by)}${via(m)}</td><td><div class="acts">${undo ? btn("Undo", "undo", m.req) : ""}</div></td></tr>`;
-      }), filtered ? "No movements match." : "No movements yet.") + (rows.length >= 300 ? `<p class="mut">Showing the newest 300. Search to find older ones.</p>` : "");
+      }), filtered ? "No movements match." : "No movements yet.")}</div>` + (rows.length >= 300 ? `<p class="mut">Showing the newest 300. Search to find older ones.</p>` : "");
+  },
+  vehicles() {
+    const f = S.form, setup = can("setup"), q = S.q.trim().toLowerCase();
+    const rows = db.vehicles.map((v) => ({ v, keys: db.keys.filter((k) => k.vehicle === v.id) })).filter(({ v, keys }) => (v.name + " " + v.plate + " " + keys.map(keyAt).join(" ")).toLowerCase().includes(q));
+    return head("Vehicles", "Who has the keys of each vehicle now.", setup && !f ? btn("Add vehicle", "form", "vehicles|", "") : "") +
+      (f ? `<div class="panel"><h2>${f.id ? "Edit vehicle" : "New vehicle"}</h2><div class="grid">${fld("Name", inp("form.name", f.name), "For example Truck 3")}${fld("Plate number", inp("form.plate", f.plate))}${fld("Spare keys", inp("form.spares", f.spares, 'type="number" min="0" max="10"'), "How many, not counting the main key")}</div>${save("Add vehicle")}</div>` : "") +
+      `<div class="bar">${search("Search vehicle, plate or person")}</div>` +
+      table(["Vehicle", "Keys", ""], rows.map(({ v, keys }) => `<tr><td><b>${esc(v.name)}</b><br><span class="mut sm">${esc(v.plate)}</span></td>
+        <td><div class="keys">${keys.map((k) => `<div><span class="mut">${esc(k.label)}</span><span>${k.emp ? `<b>${esc(keyAt(k))}</b>` : k.place ? esc(keyAt(k)) : k.lost ? bdg("Lost", "d") : bdg("Not recorded", "w")}${k.emp || k.place ? ` <span class="mut sm">since ${day(k.at)}</span>` : ""}</span>${canMove() ? btn("Hand over", "key", k.id) : ""}</div>`).join("")}</div></td>
+        <td><div class="acts">${setup ? btn("Edit", "form", "vehicles|" + v.id) + btn("Remove", "del", "vehicles|" + v.id) : ""}</div></td></tr>`), db.vehicles.length ? "No vehicles match." : "No vehicles yet.");
+  },
+  homes() {
+    const f = S.form, setup = can("setup"), q = S.q.trim().toLowerCase();
+    const rows = db.homes.map((h) => ({ h, people: db.stays.filter((s) => s.home === h.id) })).filter(({ h, people }) => (h.name + " " + h.address + " " + people.map((s) => nm("emps", s.emp)).join(" ")).toLowerCase().includes(q));
+    return head("Accommodation", "Who lives in each company accommodation now.", setup && !f ? btn("Add accommodation", "form", "homes|", "") : "") +
+      (f ? `<div class="panel"><h2>${f.id ? "Edit accommodation" : "New accommodation"}</h2><div class="grid">${fld("Name", inp("form.name", f.name), "For example Al Quoz villa 2")}${fld("Address (optional)", inp("form.address", f.address))}${fld("Beds (optional)", inp("form.beds", f.beds ?? "", 'type="number" min="1"'), "Nobody can be added when it is full")}</div>${save("Add accommodation")}</div>` : "") +
+      `<div class="bar">${search("Search accommodation or person")}</div>` +
+      (rows.map(({ h, people }) => `<div class="panel"><div class="head"><div><h2>${esc(h.name)}</h2><p class="mut">${h.address ? esc(h.address) + " · " : ""}${people.length}${h.beds !== null ? ` of ${h.beds} beds taken` : people.length === 1 ? " person" : " people"}</p></div>
+        <div class="acts">${canMove() ? btn("Add employee", "home", "h|" + h.id, "k") : ""}${setup ? btn("Edit", "form", "homes|" + h.id) + btn("Remove", "del", "homes|" + h.id) : ""}</div></div>
+        ${people.map((s) => `<div class="item-row"><div><b>${esc(nm("emps", s.emp))}</b><br><span class="mut sm">since ${day(s.at)}</span></div>${canMove() ? `<div class="acts">${btn("Move", "home", "e|" + s.emp)}${btn("Move out", "moveout", s.emp)}</div>` : ""}</div>`).join("") || '<p class="mut">Nobody lives here now.</p>'}</div>`).join("") || `<div class="panel empty">${db.homes.length ? "No accommodation matches." : "No accommodation yet."}</div>`);
   },
   locations() {
     const f = S.form, bs = [...new Set(db.locs.map((l) => l.branch))];
@@ -128,12 +152,12 @@ const V = {
   },
   items() {
     const f = S.form;
-    return head("Items", "The list of assets and consumables. Quantities come in with an Add stock movement.", f ? "" : btn("Add item", "form", "items|", "")) +
+    return head("Items", "The list of consumables, equipment and staff items. Quantities come in with an Add stock movement.", f ? "" : btn("Add item", "form", "items|", "")) +
       (f ? `<div class="panel"><h2>${f.id ? "Edit " + esc(by("items", f.id).name) : "New item"}</h2>
-        ${f.used ? "" : `<div class="f"><span style="font-weight:500">Type</span>${seg("ftype", [["asset", "Asset"], ["consumable", "Consumable"]], f.type)}<small class="mut">${f.type === "asset" ? "An employee or a branch keeps it, for example a tablet or a uniform." : "It is used up, for example boxes or detergent."}</small></div>`}
-        <div class="grid">${fld("Name", inp("form.name", f.name), "Include the model, for example Tablet, Samsung A9")}${fld("Unit", sel("form.unit", [...new Set(["piece", "pair", "box", "roll", "bottle", f.unit])].map((x) => [x, x]), f.unit))}${fld(`Minimum in ${db.main}`, inp("form.min", f.min ?? "", 'type="number" min="0"'), "You are alerted when the total drops to this number")}</div>
-        ${f.type === "asset" ? `<div class="grid">${f.used ? "" : fld("How it is tracked", sel("form.track", [["none", "By quantity"], ["serial", "By serial number"], ["sizes", "By size"]], f.track))}${f.track === "sizes" ? fld("Sizes", inp("form.sizeText", f.sizeText), "Separated by commas, for example S, M, L") : ""}${fld("In the new employee kit", inp("form.kit", f.kit, 'type="number" min="0"'), "How many each new employee gets. 0 if not in the kit")}</div>` : ""}${save("Add item")}</div>` : "") +
-      table(["Item", "Type", "Tracked by", "#Minimum", "#In the kit", "Status", ""], db.items.map((i) => `<tr><td><b>${esc(i.name)}</b></td><td>${i.type === "asset" ? "Asset" : "Consumable"}</td><td>${i.serial ? "Serial number" : i.sizes.length ? "Size: " + esc(i.sizes.join(", ")) : "Quantity"}</td><td class="n">${i.min === null ? "Not set" : i.min}</td><td class="n">${i.kit || ""}</td><td>${i.active ? bdg("Active", "g") : bdg("Not in use")}</td>
+        <div class="f"><span style="font-weight:500">Type</span>${seg("ftype", Object.entries(TYPE).map(([k, [t]]) => [k, t]), f.type)}<small class="mut">${TYPE[f.type][1]}</small></div>
+        <div class="grid">${fld("Name", inp("form.name", f.name), "Include the model, for example Tablet, Samsung A9")}${fld("Unit", sel("form.unit", [...new Set(["piece", "pair", "set", "box", "roll", "bottle", f.unit])].map((x) => [x, x]), f.unit))}${fld(`Minimum in ${db.main}`, inp("form.min", f.min ?? "", 'type="number" min="0"'), "You are alerted when the total drops to this number")}</div>
+        ${f.type !== "consumable" ? `<div class="grid">${f.used ? "" : fld("How it is tracked", sel("form.track", [["none", "By quantity"], ["serial", "By serial number"], ["sizes", "By size"]], f.track))}${f.track === "sizes" ? fld("Sizes", inp("form.sizeText", f.sizeText), "Separated by commas, for example S, M, L") : ""}${f.type === "asset" ? fld("In the new employee kit", inp("form.kit", f.kit, 'type="number" min="0"'), "How many each new employee gets. 0 if not in the kit") : ""}</div>` : ""}${save("Add item")}</div>` : "") +
+      table(["Item", "Type", "Tracked by", "#Minimum", "#In the kit", "Status", ""], db.items.map((i) => `<tr><td><b>${esc(i.name)}</b></td><td>${TYPE[i.type][0]}</td><td>${i.serial ? "Serial number" : i.sizes.length ? "Size: " + esc(i.sizes.join(", ")) : "Quantity"}</td><td class="n">${i.min === null ? "Not set" : i.min}</td><td class="n">${i.kit || ""}</td><td>${i.active ? bdg("Active", "g") : bdg("Not in use")}</td>
         <td><div class="acts">${i.active ? btn("Edit", "form", "items|" + i.id) + btn("Stop using", "stop", i.id) : btn("Use again", "start", i.id)}</div></td></tr>`), "No items yet.");
   },
   users() {
@@ -162,8 +186,16 @@ function profile(e) {
     <div class="profile"><div class="tabs">${TABS.map(([i, t]) => `<button type="button" ${t === "Company Assets" ? 'class="on" aria-current="page"' : 'disabled title="Not part of Stock and Assets"'}><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${ICONS[i]}</svg>${esc(t)}</button>`).join("")}</div>
     <div class="sheet"><h1 class="band">${esc(e.name)}</h1><h2 class="band">Company Assets</h2>
       <div class="bar">${can("request") ? btn("Give an item", "give", e.id, "k") : ""}${setup && !S.form ? btn("Edit employee", "form", "employees|" + e.id) + btn("Remove employee", "del", "employees|" + e.id) : ""}</div>
-      ${table(["Asset", "Serial number", "Size", "#Quantity", "Condition", "Since", ""], list.map((c) => `<tr><td><b>${esc(nm("items", c.item))}</b></td><td>${esc(c.sn) || '<span class="mut">–</span>'}</td><td>${esc(c.size) || '<span class="mut">–</span>'}</td><td class="n">${c.qty}</td><td>${esc(c.cond)}</td><td style="white-space:nowrap">${day(c.at)}</td><td><div class="acts">${back ? btn("Return", "ret", c.id) : ""}</div></td></tr>`), `${e.name} has no company assets.`)}
+      ${table(["Item", "Serial number", "Size", "#Quantity", "Condition", "Since", ""], list.map((c) => `<tr><td><b>${esc(nm("items", c.item))}</b></td><td>${esc(c.sn) || '<span class="mut">–</span>'}</td><td>${esc(c.size) || '<span class="mut">–</span>'}</td><td class="n">${c.qty}</td><td>${esc(c.cond)}</td><td style="white-space:nowrap">${day(c.at)}</td><td><div class="acts">${back ? btn("Return", "ret", c.id) : ""}</div></td></tr>`), `${e.name} has no items.`)}
+      ${teamSections(e)}
     </div></div>`;
+}
+const canMove = () => can("request") && can("custody");
+function teamSections(e) {
+  const keys = db.keys.filter((k) => k.emp === e.id), s = homeOf(e.id);
+  return `<h2 class="band">Vehicle Keys</h2>${table(["Vehicle", "Plate", "Key", "Since", ""], keys.map((k) => `<tr><td><b>${esc(nm("vehicles", k.vehicle))}</b></td><td>${esc(by("vehicles", k.vehicle)?.plate)}</td><td>${esc(k.label)}</td><td style="white-space:nowrap">${day(k.at)}</td><td><div class="acts">${canMove() ? btn("Hand over", "key", k.id) : ""}</div></td></tr>`), `${e.name} has no vehicle keys.`)}
+    <h2 class="band">Accommodation</h2>${table(["Accommodation", "Address", "Since", ""], s ? [`<tr><td><b>${esc(nm("homes", s.home))}</b></td><td>${esc(by("homes", s.home)?.address)}</td><td style="white-space:nowrap">${day(s.at)}</td><td><div class="acts">${canMove() ? btn("Move", "home", "e|" + e.id) + btn("Move out", "moveout", e.id) : ""}</div></td></tr>`] : [], `${e.name} is not in any accommodation.`)}
+    ${!s && canMove() && db.homes.length ? `<div>${btn("Add to accommodation", "home", "e|" + e.id)}</div>` : ""}`;
 }
 function detail(i) {
   const br = allP().filter((p) => !isMain(p) && have(i.id, null, p)), sz = i.sizes.map((s) => bdg(s + ": " + sum(allP().filter(isMain), (p) => have(i.id, s, p)))).join(" ");
@@ -173,12 +205,13 @@ function detail(i) {
 }
 function form() {
   const d = S.d, t = d.type, out = t !== "add";
-  const list = db.items.filter((i) => i.active && (t !== "give" || i.type === "asset") && (t !== "take" || i.type === "consumable") && (!out || allP().some((p) => have(i.id, null, p) > 0)));
+  const list = db.items.filter((i) => i.active && (t !== "give" || i.type !== "consumable") && (t !== "take" || i.type === "consumable") && (!out || allP().some((p) => have(i.id, null, p) > 0)));
   return `<div class="panel" id="rf"><h2>New movement</h2><div class="types">${Object.entries(TYPES).map(([k, [a, b]]) => `<button type="button" class="${k === t ? "on" : ""}" aria-pressed="${k === t}" data-act="rtype" data-arg="${k}"><b>${a}</b><span class="mut sm">${b}</span></button>`).join("")}</div>
     <div class="grid">${t === "take" ? fld("Where is it going", inp("d.to", d.to), "For example JLT move")
-      : t === "transfer" ? fld("Send to", sel("d.dest", [...allP().filter((p) => !isMain(p)), ...allP().filter(isMain)].map((p) => [p, `${pn(p)} (${locOf(p).branch})`]), d.dest, "Select a warehouse"))
+      : t === "transfer" ? fld("Move to", sel("d.dest", [...allP().filter((p) => !isMain(p)), ...allP().filter(isMain)].map((p) => [p, `${pn(p)} (${locOf(p).branch})`]), d.dest, "Select a warehouse"))
       : t === "give" ? fld("Employee", sel("d.emp", [...staff().map((e) => [e.id, e.name]), ["new", "Add a new employee"]], d.emp, "Select an employee")) + (d.emp === "new" ? fld("New employee name", inp("d.empName", d.empName)) : "")
-      : fld("Supplier (optional)", inp("d.to", d.to))}${fld(t === "add" ? "Note (optional)" : "Reason", inp("d.reason", d.reason), t === "take" ? "For example packing for a client" : "")}</div>
+      : t === "off" ? fld("What happened", sel("d.out", ["Broken", "Lost", "Sold"].map((x) => [x, x]), d.out))
+      : fld("Supplier (optional)", inp("d.to", d.to))}${fld(["add", "off"].includes(t) ? "Note (optional)" : "Reason", inp("d.reason", d.reason), t === "take" ? "For example packing for a client" : "")}</div>
     <div class="bar"><h3>Items</h3>${t === "give" ? btn("Fill the new employee kit", "kit") : ""}</div>${d.lines.map((l, n) => line(l, n, t, list)).join("")}<div>${btn("Add another item", "addline")}</div>
     <div class="bar">${btn("Save movement", "send", "", "")}${btn("Cancel", "closereq", "", "s")}</div></div>`;
 }
@@ -194,19 +227,19 @@ function line(l, n, t, list) {
         : fld("Put it in", sel(m + "place", allP().map((p) => [p, pn(p)]), l.place, "Select a warehouse"));
       if (!i.serial) h += fld("Quantity", inp(m + "qty", l.qty, 'type="number" min="1"'));
     }
-    if (i.type === "asset" && (t === "give" || (t === "add" && i.serial))) h += fld("Condition", sel(m + "cond", CONDS.map((c) => [c, c]), l.cond));
+    if (i.type !== "consumable" && (t === "give" || (t === "add" && i.serial))) h += fld("Condition", sel(m + "cond", CONDS.map((c) => [c, c]), l.cond));
   }
   return `<div class="line">${h}${btn("Remove", "delline", n)}</div>`;
 }
 const nl = (o = {}) => ({ item: "", size: "", place: "", qty: 1, sn: "", sns: "", cond: "New", ...o });
-const blank = (type = "take") => ({ type, to: "", dest: "", emp: "", empName: "", reason: "", lines: [nl()] });
+const blank = (type = "take") => ({ type, to: "", dest: "", out: "Broken", emp: "", empName: "", reason: "", lines: [nl()] });
 function best(l) {
   if (S.d.type === "add") { l.place = allP().find((p) => have(l.item, null, p) && isMain(p)) || ""; return; }
   l.place = allP().filter((p) => have(l.item, l.size, p) > 0).sort((a, b) => isMain(b) - isMain(a) || have(l.item, l.size, b) - have(l.item, l.size, a))[0] || "";
 }
 
 /* ---------- What the buttons do ---------- */
-const TABLE = { locs: "warehouses", items: "items", users: "users", employees: "employees" };
+const TABLE = { vehicles: "vehicles", homes: "homes", locs: "warehouses", items: "items", users: "users", employees: "employees" };
 const go = (p) => Object.assign(S, { page: p, form: null, note: null, menu: false, bell: false, q: "", kind: "", det: "", emp: "", d: null, moves: null });
 const saved = async (text) => { await load(); if (S.page === "moves") await searchMoves(); say("s", text); };
 const withAlerts = (text, data) => [text, ...(data.alerts || [])].join(" ");
@@ -241,10 +274,32 @@ const A = {
       v: { out: "stock", qty: c.qty, place: main.find((p) => have(c.item, null, p)) || main[0] || "", cond: "Used, good" }, ok: "Return",
       async run(v) { const { data } = await api("POST", "/returns", { cust: id, ...v }); await saved(withAlerts("Return saved.", data)); } };
   },
+  key(id) {
+    const k = by("keys", id);
+    S.dlg = { title: `${nm("vehicles", k.vehicle)}, ${k.label.toLowerCase()}`, text: `Now: ${keyAt(k)}.`,
+      fields: [["to", "Who has it now", [["", "Select an employee or warehouse"], ...staff().filter((e) => e.id !== k.emp).map((e) => ["e:" + e.id, e.name]), ...db.locs.filter((l) => l.id !== k.place).map((l) => ["w:" + l.id, "Left in " + l.name]), ["lost", "The key is lost"]]]],
+      v: { to: "" }, ok: "Save",
+      async run({ to }) {
+        if (!to) throw new Error("Select who has the key now.");
+        await api("POST", "/keys/" + id, to === "lost" ? {} : to[0] === "e" ? { emp: to.slice(2) } : { place: to.slice(2) });
+        await saved("The key was updated.");
+      } };
+  },
+  home(a) {
+    const [t, id] = a.split("|"), one = t === "e", now = (e) => nm("homes", homeOf(e)?.home);
+    S.dlg = { title: one ? `Accommodation for ${nm("emps", id)}` : `Add to ${nm("homes", id)}`, text: one ? `Now: ${now(id) || "none"}.` : "If they live somewhere else now, they move from there.",
+      fields: [one ? ["home", "Move to", [["", "Select an accommodation"], ...db.homes.filter((h) => h.id !== homeOf(id)?.home).map((h) => [h.id, h.name])]] : ["emp", "Employee", [["", "Select an employee"], ...staff().filter((e) => homeOf(e.id)?.home !== id).map((e) => [e.id, e.name + (now(e.id) ? ` (now in ${now(e.id)})` : "")])]]],
+      v: one ? { emp: id, home: "" } : { emp: "", home: id }, ok: "Save",
+      async run(v) { if (!v.emp || !v.home) throw new Error(one ? "Select an accommodation." : "Select an employee."); await api("POST", "/stays", v); await saved(`${nm("emps", v.emp)} is now in ${nm("homes", v.home)}.`); } };
+  },
+  moveout(id) {
+    S.dlg = { title: `Move out ${nm("emps", id)}`, text: `They leave ${nm("homes", homeOf(id).home)}.`, fields: [], v: {}, ok: "Move out", async run() { await api("POST", "/stays", { emp: id }); await saved(`${nm("emps", id)} moved out.`); } };
+  },
   form(a) {
     const [t, id] = a.split("|"), x = id ? by(t === "employees" ? "emps" : t, id) : null;
-    S.form = { ...{ locs: { name: "", branch: db.main }, items: { name: "", type: "asset", unit: "piece", min: "", kit: 0, track: "none", sizeText: "" }, users: { name: "", email: "", password: "" }, employees: { name: "", phone: "" } }[t], ...(x || {}), t, id: id || null };
+    S.form = { ...{ locs: { name: "", branch: db.main }, items: { name: "", type: "consumable", unit: "piece", min: "", kit: 0, track: "none", sizeText: "" }, users: { name: "", email: "", password: "" }, employees: { name: "", phone: "" }, vehicles: { name: "", plate: "", spares: 1 }, homes: { name: "", address: "", beds: "" } }[t], ...(x || {}), t, id: id || null };
     if (t === "items" && x) Object.assign(S.form, { track: x.serial ? "serial" : x.sizes.length ? "sizes" : "none", sizeText: x.sizes.join(", ") });
+    if (t === "vehicles" && x) S.form.spares = db.keys.filter((k) => k.vehicle === id).length - 1;
     if (t === "employees" && x) S.form.phone = x.phone ? "+" + x.phone : "";
   },
   async save() {
@@ -258,8 +313,8 @@ const A = {
   async start(i) { await api("PUT", `/setup/items/${i}/active`, { active: true }); await saved(`${nm("items", i)} is in use again.`); },
   del(a) {
     const [t, id] = a.split("|"), x = by(t === "employees" ? "emps" : t, id);
-    S.dlg = { title: `${t === "locs" ? "Delete" : "Remove"} ${x.name}`, fields: [], v: {}, ok: t === "locs" ? "Delete warehouse" : t === "users" ? "Remove user" : "Remove employee",
-      text: { locs: "This works only for a warehouse with no stock and no history.", users: "They can no longer open Stock and Assets. Their past movements stay.", employees: "They can no longer send stock messages or receive items. Their history stays." }[t],
+    S.dlg = { title: `${t === "locs" ? "Delete" : "Remove"} ${x.name}`, fields: [], v: {}, ok: { locs: "Delete warehouse", users: "Remove user", employees: "Remove employee", vehicles: "Remove vehicle", homes: "Remove accommodation" }[t],
+      text: { locs: "This works only for a warehouse with no stock and no history.", users: "They can no longer open Stock and Assets. Their past movements stay.", employees: "They can no longer send stock messages or receive items. Their history stays.", vehicles: "It leaves the list together with its keys. Its history stays.", homes: "This works only when nobody lives there. Its history stays." }[t],
       async run() { await api("DELETE", `/setup/${TABLE[t]}/${id}`); if (t === "employees") S.emp = ""; await saved(`${x.name} was removed.`); } };
   },
   setpass(id) {

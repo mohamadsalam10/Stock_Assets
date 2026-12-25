@@ -3,7 +3,9 @@
 import express from "express";
 import { sameText, sha } from "./auth.js";
 import { MAIN } from "./db.js";
-import { Bad, record, undo, lock, label, countAt, CONDS } from "./stock.js";
+import { moveKey, moveHome } from "./team.js";
+import { movements } from "./movements.js";
+import { Bad, record, undo, lock, label, OFF, countAt, CONDS } from "./stock.js";
 import { phoneDigits } from "./phone.js";
 
 const bad = (m) => { throw new Bad(m); };
@@ -63,13 +65,16 @@ const load = async (q) => ({
   items: (await q.query("SELECT * FROM items WHERE active ORDER BY pos")).rows,
   places: (await q.query("SELECT * FROM warehouses ORDER BY pos")).rows,
   emps: (await q.query("SELECT id,name FROM employees WHERE active ORDER BY pos")).rows,
+  vehicles: (await q.query("SELECT id,name,plate FROM vehicles WHERE active ORDER BY pos")).rows,
+  homes: (await q.query("SELECT id,name,address,beds FROM homes WHERE active ORDER BY pos")).rows,
 });
+const TYPE = { consumable: "consumable", equipment: "equipment", asset: "staff item" };
 async function whereIs(q, items) {
   const ids = items.map((i) => i.id);
   const { rows: qty } = await q.query("SELECT s.item_id, s.size, s.qty, w.name AS place FROM stock s JOIN warehouses w ON w.id=s.warehouse_id WHERE s.qty>0 AND s.item_id = ANY($1::text[]) ORDER BY w.pos, s.size", [ids]);
   const { rows: pcs } = await q.query("SELECT p.item_id, p.sn, p.cond, w.name AS place FROM pieces p JOIN warehouses w ON w.id=p.warehouse_id WHERE p.item_id = ANY($1::text[]) ORDER BY p.sn", [ids]);
   return items.map((i) => ({
-    item: i.name, type: i.type, unit: i.unit, minimum: i.min,
+    item: i.name, type: TYPE[i.type], unit: i.unit, minimum: i.min,
     in_stock: i.serial
       ? pcs.filter((p) => p.item_id === i.id).map((p) => ({ serial: p.sn, warehouse: p.place, condition: p.cond }))
       : qty.filter((s) => s.item_id === i.id).map((s) => ({ ...(s.size ? { size: s.size } : {}), warehouse: s.place, quantity: s.qty })),
@@ -78,31 +83,50 @@ async function whereIs(q, items) {
 const holding = async (q, where, params) => (await q.query(`SELECT c.*, i.name, e.name AS emp_name FROM custody c JOIN items i ON i.id=c.item_id
   JOIN employees e ON e.id=c.employee_id WHERE ${where} ORDER BY c.since, c.id`, params)).rows;
 
+// Everything employees have: items, vehicle keys and accommodation.
+async function has(q) {
+  const keys = (await q.query(`SELECT e.id, e.name AS employee, v.name || ', ' || lower(k.label) AS item, k.since FROM vehicle_keys k JOIN vehicles v ON v.id=k.vehicle_id JOIN employees e ON e.id=k.employee_id WHERE v.active ORDER BY k.pos`)).rows;
+  const stays = (await q.query("SELECT e.id, e.name AS employee, h.name AS item, s.since FROM stays s JOIN homes h ON h.id=s.home_id JOIN employees e ON e.id=s.employee_id ORDER BY s.since")).rows;
+  return [
+    ...(await holding(q, "true", [])).map((c) => ({ id: c.employee_id, employee: c.emp_name, what: "item", item: label(c), quantity: c.qty, condition: c.cond, since: c.since, text: `${c.qty} x ${label(c)}` })),
+    ...keys.map((k) => ({ ...k, what: "vehicle key", text: `key: ${k.item}` })), ...stays.map((s) => ({ ...s, what: "accommodation", text: `lives in ${s.item}` })),
+  ];
+}
 async function context(db, who) {
-  const { items, places, emps } = await load(db);
+  const { items, places, emps, vehicles, homes } = await load(db);
   return {
     ok: true, known: true, employee: who.name, main_store: MAIN,
-    items: items.map((i) => ({ name: i.name, type: i.type, ...(i.sizes.length ? { sizes: i.sizes } : {}), ...(i.serial ? { has_serial_numbers: true } : {}) })),
+    items: items.map((i) => ({ name: i.name, type: TYPE[i.type], ...(i.sizes.length ? { sizes: i.sizes } : {}), ...(i.serial ? { has_serial_numbers: true } : {}) })),
     warehouses: places.map((p) => `${p.name} (${p.branch})`), employees: emps.map((e) => e.name),
-    sender_is_holding: (await holding(db, "c.employee_id=$1", [who.id])).map((c) => `${c.qty} x ${label(c)}`),
+    vehicles: vehicles.map((v) => v.name + (v.plate ? ` (${v.plate})` : "")), accommodation: homes.map((h) => h.name),
+    sender_is_holding: (await has(db)).filter((x) => x.id === who.id).map((x) => x.text),
   };
 }
 
 async function lookup(db, who, b) {
-  const what = txt(b.what).toLowerCase(), search = txt(b.search), { items } = await load(db);
+  const what = txt(b.what).toLowerCase(), search = txt(b.search), { items, homes } = await load(db);
   const want = words(search), fits = (s) => { const h = words(s); return want.every((w) => h.includes(w)) || tight(s).includes(tight(search)); };
   if (what === "custody") {
     const own = !search || /^(me|my|mine|i|myself)$/i.test(search);
-    const rows = (await holding(db, own ? "c.employee_id=$1" : "$1::text IS NOT NULL", [who.id])).filter((c) => own || fits(`${c.emp_name} ${c.name} ${c.sn}`));
-    return { ok: true, results: rows.slice(0, 60).map((c) => ({ employee: c.emp_name, item: label(c), quantity: c.qty, condition: c.cond, since: c.since })) };
+    const rows = (await has(db)).filter((x) => (own ? x.id === who.id : fits(`${x.employee} ${x.item}`)));
+    return { ok: true, results: rows.slice(0, 60).map(({ id, text, ...x }) => x) };
+  }
+  if (what === "vehicles") {
+    const { rows } = await db.query(`SELECT v.name, v.plate, k.label, k.lost, k.since, e.name AS emp, w.name AS place FROM vehicle_keys k JOIN vehicles v ON v.id=k.vehicle_id
+      LEFT JOIN employees e ON e.id=k.employee_id LEFT JOIN warehouses w ON w.id=k.warehouse_id WHERE v.active ORDER BY v.pos, k.pos`);
+    return { ok: true, results: rows.filter((k) => !search || fits(`${k.name} ${k.plate} ${k.emp || ""} ${k.place || ""}`)).slice(0, 60)
+      .map((k) => ({ vehicle: k.name, plate: k.plate, key: k.label, where: k.emp ? `with ${k.emp}` : k.place ? `in ${k.place}` : k.lost ? "lost" : "not recorded", since: k.since })) };
+  }
+  if (what === "accommodation") {
+    const people = (await has(db)).filter((x) => x.what === "accommodation");
+    return { ok: true, results: homes.map((h) => ({ accommodation: h.name, address: h.address, beds: h.beds, people: people.filter((p) => p.item === h.name).map((p) => p.employee) }))
+      .filter((h) => !search || fits(`${h.accommodation} ${h.address}`) || h.people.some(fits)) };
   }
   if (what === "movements") {
-    const { rows } = await db.query(`SELECT m.at, i.name, m.size, m.sn, w.name AS warehouse, m.change, m.what, m.by_name FROM movements m JOIN items i ON i.id=m.item_id
-      LEFT JOIN warehouses w ON w.id=m.warehouse_id ORDER BY m.id DESC LIMIT 500`);
-    return { ok: true, results: rows.filter((m) => !search || fits(`${label(m)} ${m.what} ${m.by_name} ${m.warehouse || ""}`)).slice(0, 15)
-      .map((m) => ({ when: m.at, item: label(m), change: m.change, warehouse: m.warehouse, what: m.what, by: m.by_name })) };
+    const rows = await movements(db, { id: "", perms: ["moves"] }, search, "", 15);
+    return { ok: true, results: rows.map((m) => ({ when: m.at, type: m.title.split(":")[0], item: label(m), quantity: m.qty, from: m.from, to: m.to, reason: m.reason, by: m.by, undone: m.undone })) };
   }
-  if (what !== "stock") bad("what must be stock, custody or movements.");
+  if (what !== "stock") bad("what must be stock, custody, vehicles, accommodation or movements.");
   let found = items.filter((i) => !search || fits(i.name));
   let rows = await whereIs(db, found.length ? found : items);
   if (search && !found.length) { // Perhaps a warehouse name.
@@ -113,12 +137,12 @@ async function lookup(db, who, b) {
 
 async function act(q, who, b) {
   const action = txt(b.action).toLowerCase().replace(/[^a-z]/g, "");
-  const f = Object.fromEntries(["item", "quantity", "size", "serials", "from_warehouse", "to_warehouse", "destination", "employee", "reason", "condition", "outcome"].map((k) => [k, txt(b[k])]));
+  const f = Object.fromEntries(["item", "quantity", "size", "serials", "from_warehouse", "to_warehouse", "destination", "employee", "reason", "condition", "outcome", "key"].map((k) => [k, txt(b[k])]));
   if (Number(f.quantity) === 0) f.quantity = ""; // The assistant sends 0 when no number was given.
   const actor = { employeeId: who.id, name: who.name, source: "whatsapp" };
   actor.messageId = txt(b.message_id);
   // The same action from the same message counts once, even if n8n or WhatsApp sends it twice.
-  if (txt(b.message_id)) actor.key = sha([b.message_id, action, f.item, f.quantity, f.size, f.serials, f.from_warehouse, f.to_warehouse, f.employee].join("|").toLowerCase());
+  if (txt(b.message_id)) actor.key = sha([b.message_id, action, f.item, f.quantity, f.size, f.serials, f.from_warehouse, f.to_warehouse, f.employee, f.outcome, f.key].join("|").toLowerCase());
 
   if (action === "undo") { // Reverses everything the sender's last message recorded.
     await lock(q);
@@ -129,22 +153,42 @@ async function act(q, who, b) {
     const done = [], alerts = [];
     for (const [n, r] of group.entries()) {
       const u = await undo(q, r.id, { ...actor, key: actor.key && (n ? `${actor.key}:${n}` : actor.key) });
-      done.push(`${u.title}, ${u.lines.map((l) => `${l.qty} x ${label(l)}`).join(", ")}`);
+      done.push(u.lines[0].key || u.lines[0].stay ? u.title : `${u.title}, ${u.lines.map((l) => `${l.qty} x ${label(l)}`).join(", ")}`);
       alerts.push(...u.alerts);
     }
     return { ok: true, message: `Done. ${done.join("; ")}.`, ...(alerts.length ? { low_stock: alerts } : {}) };
   }
-  if (!["take", "transfer", "give", "add", "return"].includes(action)) bad("action must be take, transfer, give, add, return or undo.");
-  const { items, places, emps } = await load(q);
+  if (!["take", "transfer", "give", "add", "return", "writeoff", "key", "movein", "moveout"].includes(action)) bad("action must be take, transfer, give, add, return, write_off, key, move_in, move_out or undo.");
+  const { items, places, emps, vehicles, homes } = await load(q);
   const employee = () => (!f.employee || /^(me|myself|i|sender)$/i.test(f.employee) ? who : pick(emps, f.employee, "employee"));
   const place = (t) => pick(places, t, "warehouse", (p) => p.branch);
   const cond = CONDS.find((c) => c.toLowerCase() === f.condition.toLowerCase());
   const serials = f.serials.split(",").map((s) => s.trim()).filter(Boolean);
 
   if (action === "return") return giveBack();
+  if (action === "movein" || action === "moveout") {
+    const home = action === "movein" ? pick(homes, f.item || f.destination, "accommodation") : null;
+    const done = await moveHome(q, employee().id, home?.id, actor);
+    return { ok: true, message: `${done.duplicate ? "Already recorded" : "Recorded"}: ${done.title}.` };
+  }
+  if (action === "key") {
+    const v = pick(vehicles, f.item, "vehicle", (x) => x.plate), lost = /lost|stolen|missing/i.test(f.outcome);
+    if (!lost && !f.employee && !f.to_warehouse) bad(`Who has the key of ${v.name} now, or which warehouse is it in?`);
+    const e = !lost && f.employee ? employee() : null, w = !lost && !e ? place(f.to_warehouse) : null;
+    const { rows: keys } = await q.query("SELECT * FROM vehicle_keys WHERE vehicle_id=$1 ORDER BY pos", [v.id]);
+    const own = keys.filter((k) => k.employee_id === who.id); // "I left the key in WH84" means the key the sender has.
+    let k = keys.find((x) => x.label === "Main key");
+    if (/spare/i.test(f.key)) {
+      const spares = keys.filter((x) => x !== k), number = f.key.match(/\d+/)?.[0];
+      if (!spares.length) bad(`${v.name} has no spare key recorded.`);
+      k = spares.length === 1 ? spares[0] : spares.find((x) => number && x.label === (number === "1" ? "Spare key" : `Spare key ${number}`)) || bad(`Which spare key of ${v.name}? ${spares.map((x) => x.label).join(", ")}.`);
+    } else if (!/main/i.test(f.key) && own.length === 1 && e?.id !== who.id) k = own[0];
+    const done = await moveKey(q, k.id, { emp: e?.id, place: w?.id }, actor);
+    return { ok: true, message: `${done.duplicate ? "Already recorded" : "Recorded"}: ${done.title}. Before: ${done.lines[0].from}.` };
+  }
 
   const i = pick(items, f.item, "item");
-  if (action === "take" && i.type === "asset") bad(`${i.name} is an asset. If an employee is keeping it, use action give. If it is going to another warehouse, use action transfer.`);
+  if (action === "take" && i.type !== "consumable") bad(`${i.name} is not used up. If an employee takes or keeps it, use action give. If it is going to another warehouse, use action transfer. If it is broken, lost or sold, use action write_off.`);
   const size = i.sizes.length ? i.sizes.find((s) => s.toLowerCase() === f.size.toLowerCase()) || bad(`Which size of ${i.name}? Sizes: ${i.sizes.join(", ")}.`) : "";
   const amount = () => Number(f.quantity || bad(`How many ${i.name}?`));
   let lines;
@@ -166,7 +210,9 @@ async function act(q, who, b) {
   }
   const to = action === "transfer" ? pick(places, f.to_warehouse || f.destination, "warehouse", (p) => p.branch) : null;
   const e = action === "give" ? employee() : null;
-  const done = await record(q, { type: action, to: action === "take" || action === "add" ? f.destination : "", dest: to?.id, emp: e?.id, reason: f.reason, lines }, actor);
+  const out = OFF.find((x) => x.toLowerCase() === f.outcome.toLowerCase()) || (/damag|broken/i.test(f.outcome) ? "Broken" : /lost|stolen|missing/i.test(f.outcome) ? "Lost" : "");
+  if (action === "writeoff" && !out) bad(`What happened to the ${i.name}? Broken, lost or sold.`);
+  const done = await record(q, { type: action === "writeoff" ? "off" : action, out, to: action === "take" || action === "add" ? f.destination : "", dest: to?.id, emp: e?.id, reason: f.reason || (action === "give" ? f.destination : ""), lines }, actor);
   return reply(q, done, places);
 
   async function giveBack() {

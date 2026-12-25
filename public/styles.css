@@ -146,3 +146,8 @@ tr.link{cursor:pointer}tr.link:hover{background:var(--soft)}
 .bdg.b{background:rgb(0 79 229/10%);color:var(--b)}
 td.when{white-space:nowrap}
 tr.undone td b{text-decoration:line-through;color:var(--muted);font-weight:500}
+
+/* Vehicles */
+.keys{display:flex;flex-direction:column;gap:8px}
+.keys>div{display:grid;grid-template-columns:100px minmax(180px,1fr) auto;gap:12px;align-items:center}
+.tight td,.tight th{padding-left:9px;padding-right:9px}

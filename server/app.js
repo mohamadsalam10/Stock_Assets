@@ -3,7 +3,9 @@ import express from "express";
 import { fileURLToPath } from "node:url";
 import { MAIN, PERMS, newId } from "./db.js";
 import { startSession, endSession, currentUser, checkPassword, hashPassword, loginLimit } from "./auth.js";
-import { Bad, record, undo, lock, label } from "./stock.js";
+import { Bad, record, undo, lock } from "./stock.js";
+import { moveKey, moveHome } from "./team.js";
+import { movements } from "./movements.js";
 import { phoneDigits } from "./phone.js";
 import { botRoutes } from "./bot.js";
 
@@ -77,7 +79,7 @@ export function createApp(db, env = process.env) {
         emp = newId();
         await q.query("INSERT INTO employees (id,name) VALUES ($1,$2)", [emp, name]);
       }
-      return record(q, { type: b.type, to: b.to, dest: b.dest, emp, reason: b.reason, lines: b.lines }, actor(req));
+      return record(q, { type: b.type, to: b.to, dest: b.dest, emp, reason: b.reason, out: b.out, lines: b.lines }, actor(req));
     }));
   });
   app.post("/api/returns", need("request"), async (req, res) => {
@@ -85,6 +87,10 @@ export function createApp(db, env = process.env) {
     const { cust, qty, place, cond, out } = req.body;
     res.json(await db.tx((q) => record(q, { type: "ret", out, lines: [{ cust, qty, place, cond }] }, actor(req))));
   });
+  app.post("/api/keys/:id", need("custody"), need("request"), async (req, res) =>
+    res.json(await db.tx((q) => moveKey(q, req.params.id, { emp: req.body.emp, place: req.body.place }, actor(req)))));
+  app.post("/api/stays", need("custody"), need("request"), async (req, res) =>
+    res.json(await db.tx((q) => moveHome(q, req.body.emp, req.body.home, actor(req)))));
   app.post("/api/requests/:id/undo", need("request"), async (req, res) => {
     res.json(await db.tx(async (q) => {
       const { rows: [r] } = await q.query("SELECT by_user FROM requests WHERE id=$1", [req.params.id]);
@@ -116,7 +122,7 @@ export function createApp(db, env = process.env) {
     await db.tx(async (q) => {
       await lock(q);
       const { rows: [x] } = await q.query(`SELECT EXISTS(SELECT 1 FROM stock WHERE warehouse_id=$1 AND qty>0) OR EXISTS(SELECT 1 FROM pieces WHERE warehouse_id=$1)
-        OR EXISTS(SELECT 1 FROM movements WHERE warehouse_id=$1) OR EXISTS(SELECT 1 FROM requests WHERE dest_id=$1) AS used`, [id]);
+        OR EXISTS(SELECT 1 FROM movements WHERE warehouse_id=$1) OR EXISTS(SELECT 1 FROM requests WHERE dest_id=$1) OR EXISTS(SELECT 1 FROM vehicle_keys WHERE warehouse_id=$1) AS used`, [id]);
       if (x.used) bad("This warehouse has stock or history, so it cannot be deleted.");
       await q.query("DELETE FROM warehouses WHERE id=$1", [id]);
     });
@@ -133,9 +139,11 @@ export function createApp(db, env = process.env) {
       await freeName(q, "items", name, id);
       const { rows: [old] } = await q.query(`SELECT i.*, ${USED} AS used FROM items i WHERE id=$1`, [id]);
       if (req.params.id && !old) bad("This item was not found.");
-      const fixed = old?.used; // Type and tracking cannot change once an item has history.
-      const type = fixed ? old.type : b.type === "consumable" ? "consumable" : "asset";
-      const track = fixed ? (old.serial ? "serial" : old.sizes.length ? "sizes" : "none") : type === "asset" ? b.track : "none";
+      const fixed = old?.used; // How it is tracked cannot change once an item has history.
+      const type = ["consumable", "equipment", "asset"].includes(b.type) ? b.type : bad("Select the type.");
+      const track = fixed ? (old.serial ? "serial" : old.sizes.length ? "sizes" : "none") : type !== "consumable" ? b.track : "none";
+      if (type === "consumable" && track !== "none") bad("An item with serial numbers or sizes cannot be a consumable.");
+      if (type === "consumable" && old && (await q.query("SELECT 1 FROM custody WHERE item_id=$1", [id])).rows.length) bad("An employee still has this item, so it cannot become a consumable.");
       const sizes = track === "sizes" ? [...new Set(text(b.sizeText, 1000).split(",").map((s) => s.trim()).filter(Boolean))] : [];
       if (track === "sizes" && !sizes.length) bad("Write at least one size.");
       for (const s of (old?.sizes || []).filter((s) => !sizes.includes(s))) {
@@ -185,7 +193,66 @@ export function createApp(db, env = process.env) {
       await lock(q);
       const { rows } = await q.query("SELECT 1 FROM custody WHERE employee_id=$1", [req.params.id]);
       if (rows.length) bad("This employee still has items. Return them first.");
+      if ((await q.query("SELECT 1 FROM vehicle_keys WHERE employee_id=$1", [req.params.id])).rows.length) bad("This employee still has a vehicle key. Hand it over first.");
+      if ((await q.query("SELECT 1 FROM stays WHERE employee_id=$1", [req.params.id])).rows.length) bad("This employee is still in an accommodation. Move them out first.");
       await q.query("UPDATE employees SET active=false, phone=NULL WHERE id=$1", [req.params.id]);
+    });
+    saved(res, req.params.id);
+  });
+
+  async function saveVehicle(req, res) {
+    const id = req.params.id || newId(), name = text(req.body.name) || bad("Write a name."), plate = text(req.body.plate, 50);
+    const spares = Number(req.body.spares ?? 1);
+    if (!Number.isInteger(spares) || spares < 0 || spares > 10) bad("The number of spare keys must be between 0 and 10.");
+    await db.tx(async (q) => {
+      await lock(q);
+      await freeActiveName(q, "vehicles", name, id);
+      if (req.params.id) await q.query("UPDATE vehicles SET name=$2, plate=$3 WHERE id=$1", [id, name, plate]);
+      else {
+        await q.query("INSERT INTO vehicles (id,name,plate) VALUES ($1,$2,$3)", [id, name, plate]);
+        await q.query("INSERT INTO vehicle_keys (id,vehicle_id,label) VALUES ($1,$2,'Main key')", [newId(), id]);
+      }
+      const { rows } = await q.query("SELECT * FROM vehicle_keys WHERE vehicle_id=$1 AND label<>'Main key' ORDER BY pos", [id]);
+      for (let n = rows.length; n < spares; n++) await q.query("INSERT INTO vehicle_keys (id,vehicle_id,label) VALUES ($1,$2,$3)", [newId(), id, n ? `Spare key ${n + 1}` : "Spare key"]);
+      for (const k of rows.slice(spares)) {
+        if (k.employee_id || k.warehouse_id) bad(`${k.label} is still with somebody or in a warehouse. Mark it as lost first.`);
+        await q.query("DELETE FROM vehicle_keys WHERE id=$1", [k.id]);
+      }
+    });
+    saved(res, id);
+  }
+  setup.post("/vehicles", saveVehicle);
+  setup.put("/vehicles/:id", saveVehicle);
+  setup.delete("/vehicles/:id", async (req, res) => {
+    await db.tx(async (q) => {
+      await lock(q);
+      await q.query("UPDATE vehicle_keys SET employee_id=NULL, warehouse_id=NULL WHERE vehicle_id=$1", [req.params.id]);
+      await q.query("UPDATE vehicles SET active=false WHERE id=$1", [req.params.id]);
+    });
+    saved(res, req.params.id);
+  });
+
+  async function saveHome(req, res) {
+    const id = req.params.id || newId(), name = text(req.body.name) || bad("Write a name."), address = text(req.body.address);
+    const beds = req.body.beds === "" || req.body.beds == null ? null : Number(req.body.beds);
+    if (beds !== null && (!Number.isInteger(beds) || beds < 1 || beds > 10000)) bad("The number of beds must be a whole number of 1 or more.");
+    await db.tx(async (q) => {
+      await lock(q);
+      await freeActiveName(q, "homes", name, id);
+      const { rows: [{ n }] } = await q.query("SELECT count(*)::int AS n FROM stays WHERE home_id=$1", [id]);
+      if (beds !== null && beds < n) bad(`${n} people live here, so it needs at least ${n} beds.`);
+      if (req.params.id) await q.query("UPDATE homes SET name=$2, address=$3, beds=$4 WHERE id=$1", [id, name, address, beds]);
+      else await q.query("INSERT INTO homes (id,name,address,beds) VALUES ($1,$2,$3,$4)", [id, name, address, beds]);
+    });
+    saved(res, id);
+  }
+  setup.post("/homes", saveHome);
+  setup.put("/homes/:id", saveHome);
+  setup.delete("/homes/:id", async (req, res) => {
+    await db.tx(async (q) => {
+      await lock(q);
+      if ((await q.query("SELECT 1 FROM stays WHERE home_id=$1", [req.params.id])).rows.length) bad("People still live here. Move them out first.");
+      await q.query("UPDATE homes SET active=false WHERE id=$1", [req.params.id]);
     });
     saved(res, req.params.id);
   });
@@ -238,35 +305,19 @@ async function freeName(q, table, name, id) {
   const { rows } = await q.query(`SELECT 1 FROM ${table} WHERE lower(name)=lower($1) AND id<>$2`, [name, id]);
   if (rows.length) bad(`${name} already exists.`);
 }
+async function freeActiveName(q, table, name, id) {
+  const { rows } = await q.query(`SELECT 1 FROM ${table} WHERE lower(name)=lower($1) AND id<>$2 AND active`, [name, id]);
+  if (rows.length) bad(`${name} already exists.`);
+}
 async function freeEmployeeName(q, name, id = "") {
   const { rows } = await q.query("SELECT 1 FROM employees WHERE lower(name)=lower($1) AND id<>$2 AND active", [name, id]);
   if (rows.length) bad(`${name} already exists.`);
 }
 
-// One row for each item that was added, removed, moved, given or returned, with where it came from and went to.
-// People without the "See all movements" permission get only their own.
-const KINDS = { add: "Add stock", take: "Take out: ", transfer: "Transfer to ", give: "Give to ", ret: "Return from " };
-async function movements(db, user, search = "", kind = "") {
-  const { rows } = await db.query(`SELECT r.id AS req, r.type, r.title, r.reason, r.undone, r.at, r.source, r.by_name AS by, r.by_user=$1 AS mine, r.lines AS all_lines,
-      l.line, w.name AS place, d.name AS dest, e.name AS emp
-    FROM requests r CROSS JOIN LATERAL jsonb_array_elements(r.lines) WITH ORDINALITY AS l(line, n)
-    LEFT JOIN warehouses w ON w.id = l.line->>'place' LEFT JOIN warehouses d ON d.id = r.dest_id LEFT JOIN employees e ON e.id = r.employee_id
-    WHERE ($2 OR r.by_user=$1) AND ($3='' OR r.type=$3 OR (r.type='undo' AND strpos(r.title, 'Undo: ' || $4) = 1))
-      AND ($5='' OR strpos(lower(concat_ws(' ', l.line->>'name', l.line->>'size', l.line->>'sn', l.line->>'sns', r.title, r.reason, r.by_name, w.name, d.name, e.name)), lower($5)) > 0)
-    ORDER BY r.seq DESC, l.n LIMIT 300`, [user.id, user.perms.includes("moves"), KINDS[kind] ? kind : "", KINDS[kind] || "", search]);
-  return rows.map(({ all_lines, line: l, place, dest, emp, title, ...m }) => {
-    const first = title.replace(/^Undo: /, ""), was = Object.keys(KINDS).find((k) => first.startsWith(KINDS[k])), rest = first.slice(KINDS[was].length);
-    const lost = rest.endsWith(": lost") ? "Lost" : "Damaged";
-    let [from, to] = { add: [rest.replace(/^ from /, "") || "New stock", place], take: [place, rest], transfer: [place, dest], give: [place, emp], ret: [emp, place || lost] }[was];
-    if (m.type === "undo") [from, to] = [to, from];
-    return { ...m, was, title, from, to, name: l.name, size: l.size, sn: l.sn, sns: l.sns, qty: l.qty, lines: all_lines.map((x) => `${x.qty} × ${label(x)}`).join(", ") };
-  });
-}
-
 // Everything this user is allowed to see, in one answer.
 async function state(db, u) {
   const can = (p) => u.perms.includes(p), all = async (sql, p) => (await db.query(sql, p)).rows;
-  const s = { main: MAIN, me: { id: u.id, name: u.name, email: u.email, p: u.perms }, locs: [], items: [], qty: {}, pieces: [], emps: [], custody: [], moves: [], bell: [], unseen: 0, users: [] };
+  const s = { main: MAIN, me: { id: u.id, name: u.name, email: u.email, p: u.perms }, locs: [], items: [], qty: {}, pieces: [], emps: [], custody: [], vehicles: [], keys: [], homes: [], stays: [], moves: [], bell: [], unseen: 0, users: [] };
   if (!u.perms.length) return s;
   s.locs = await all("SELECT id,name,branch FROM warehouses ORDER BY pos");
   s.items = await all(`SELECT id,name,type,unit,min,serial,sizes,kit,active,${USED} AS used FROM items i ORDER BY pos`);
@@ -274,6 +325,12 @@ async function state(db, u) {
   s.pieces = await all("SELECT item_id AS item, sn, warehouse_id AS place, cond FROM pieces ORDER BY sn");
   s.emps = await all(`SELECT id,name,active${can("setup") ? ",phone" : ""} FROM employees ORDER BY pos`);
   if (can("custody") || can("stock") || can("setup")) s.custody = await all("SELECT id, employee_id AS emp, item_id AS item, size, sn, qty, cond, since FROM custody ORDER BY since, id");
+  if (can("custody") || can("setup")) {
+    s.vehicles = await all("SELECT id,name,plate FROM vehicles WHERE active ORDER BY pos");
+    s.keys = await all("SELECT k.id, k.vehicle_id AS vehicle, k.label, k.employee_id AS emp, k.warehouse_id AS place, k.lost, k.since FROM vehicle_keys k JOIN vehicles v ON v.id=k.vehicle_id WHERE v.active ORDER BY k.pos");
+    s.homes = await all("SELECT id,name,address,beds FROM homes WHERE active ORDER BY pos");
+    s.stays = await all("SELECT employee_id AS emp, home_id AS home, since FROM stays ORDER BY since");
+  }
   if (can("moves") || can("request")) s.moves = await movements(db, u);
   if (can("stock")) {
     s.bell = await all("SELECT text AS t, at, at > $1 AS unseen FROM alerts ORDER BY id DESC LIMIT 30", [u.bell_seen]);
